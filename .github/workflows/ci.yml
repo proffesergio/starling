@@ -1,0 +1,276 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  # Stage 1 --------------------------------------------------------------
+  lint:
+    name: Stage 1 — lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r server/requirements.txt
+          pip install ruff mypy
+      - name: ruff
+        run: ruff check server/ runner/
+      - name: ruff format --check
+        run: ruff format --check server/ runner/
+      - name: mypy
+        run: mypy server/app --ignore-missing-imports
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Console lint + typecheck
+        working-directory: console
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+
+  # Stage 2 --------------------------------------------------------------
+  schema:
+    name: Stage 2 — schema
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: starling
+          POSTGRES_PASSWORD: starling
+          POSTGRES_DB: starling
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGPASSWORD: starling
+      PGHOST: localhost
+      PGUSER: starling
+      PGDATABASE: starling
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply migrations in order
+        run: |
+          set -euo pipefail
+          for f in server/migrations/*.sql; do
+            echo "=== $f"
+            psql -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+      - name: Assert expected objects exist
+        run: |
+          set -euo pipefail
+          for t in tenants users devices licensing_seats automation_tasks \
+                   task_runs execution_logs authorized_packages \
+                   test_bundles scenarios network_profiles; do
+            psql -v ON_ERROR_STOP=1 -tAc \
+              "SELECT to_regclass('public.$t') IS NOT NULL;" | grep -qx t \
+              || { echo "missing table: $t"; exit 1; }
+          done
+
+      - name: Enforcement must actually enforce
+        run: |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -q -c \
+            "INSERT INTO tenants (slug, display_name, seat_limit, status)
+             VALUES ('ci','CI',1,'active');"
+
+          # An unauthorised package must be refused by the database, not by
+          # application code. If this insert succeeds the gate is broken.
+          if psql -q -c \
+            "INSERT INTO automation_tasks (tenant_id, name, target_package, state)
+             SELECT id,'x','com.example.unauthorised','queued'
+               FROM tenants WHERE slug='ci';" 2>/dev/null; then
+            echo "FAIL: unauthorised package was accepted"; exit 1
+          fi
+          echo "OK: unauthorised package rejected"
+
+          psql -v ON_ERROR_STOP=1 -q -c \
+            "INSERT INTO devices (tenant_id, fingerprint_hash, status)
+             SELECT id, decode('aa','hex'),'active' FROM tenants WHERE slug='ci';
+             INSERT INTO devices (tenant_id, fingerprint_hash, status)
+             SELECT id, decode('bb','hex'),'active' FROM tenants WHERE slug='ci';
+             INSERT INTO licensing_seats (tenant_id, device_id, state, assigned_at)
+             SELECT tenant_id, id,'active',now() FROM devices
+              WHERE fingerprint_hash=decode('aa','hex');"
+
+          if psql -q -c \
+            "INSERT INTO licensing_seats (tenant_id, device_id, state, assigned_at)
+             SELECT tenant_id, id,'active',now() FROM devices
+              WHERE fingerprint_hash=decode('bb','hex');" 2>/dev/null; then
+            echo "FAIL: seat limit was not enforced"; exit 1
+          fi
+          echo "OK: seat limit enforced"
+
+      - name: Re-applying a migration must fail, not half-apply
+        run: |
+          set -euo pipefail
+          if psql -v ON_ERROR_STOP=1 -q -f server/migrations/0001_init.sql 2>/dev/null; then
+            echo "FAIL: re-apply silently succeeded"; exit 1
+          fi
+          psql -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM tenants;" >/dev/null
+          echo "OK: re-apply rejected and schema intact"
+
+  # Stage 3 --------------------------------------------------------------
+  contract:
+    name: Stage 3 — API contract
+    runs-on: ubuntu-latest
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r server/requirements.txt
+
+      - name: Hand-written spec must parse with no dangling refs
+        working-directory: server
+        run: |
+          python - <<'PY'
+          import re, sys, yaml
+          spec = yaml.safe_load(open('openapi/openapi.yaml', encoding='utf8'))
+          txt = open('openapi/openapi.yaml', encoding='utf8').read()
+          missing = [
+              f'{a}/{b}' for a, b in set(re.findall(r'#/components/(\w+)/(\w+)', txt))
+              if b not in spec.get('components', {}).get(a, {})
+          ]
+          if missing:
+              sys.exit(f'unresolved $refs: {missing}')
+          print(f"spec OK: {len(spec['paths'])} paths")
+          PY
+
+      - name: Every device-facing route must be documented
+        working-directory: server
+        env:
+          ENVIRONMENT: development
+          DATABASE_URL: postgresql://u:p@localhost:5432/db
+          JWT_SECRET: ci-only-secret-value-at-least-32-chars-long
+          FINGERPRINT_SALT: ci-only-salt-16chars
+        run: |
+          python - <<'PY'
+          import sys, yaml
+          from app.main import create_app
+          documented = set(yaml.safe_load(open('openapi/openapi.yaml', encoding='utf8'))['paths'])
+          live = {
+              r.path.removeprefix('/api/v1')
+              for r in create_app().routes
+              if getattr(r, 'methods', None) and r.path.startswith('/api/v1')
+          }
+          # openapi.yaml documents the device-facing contract only. Console,
+          # social, oauth, media, webhook, and admin routes are internal.
+          internal = ('/console', '/social', '/oauth', '/webhooks', '/admin')
+          live = {p for p in live if not p.startswith(internal)}
+          undocumented = live - documented
+          if undocumented:
+              sys.exit(f'routes missing from openapi.yaml: {sorted(undocumented)}')
+          print(f'contract OK: {len(live)} device-facing routes documented')
+          PY
+
+  # Stage 4 --------------------------------------------------------------
+  test:
+    name: Stage 4 — pytest
+    runs-on: ubuntu-latest
+    needs: [lint]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: starling
+          POSTGRES_PASSWORD: starling
+          POSTGRES_DB: starling_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://starling:starling@localhost:5432/starling_test
+      PGPASSWORD: starling
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r server/requirements.txt
+
+      - name: Apply migrations to the test database
+        run: |
+          set -euo pipefail
+          for f in server/migrations/*.sql; do
+            psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+      - name: Run the full suite
+        working-directory: server
+        run: pytest -q
+
+  # Stage 5 --------------------------------------------------------------
+  client:
+    name: Stage 5 — Android assemble
+    runs-on: ubuntu-latest
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Assemble debug + androidTest
+        working-directory: client-android
+        run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
+          else
+            echo "no gradle wrapper yet — skipping"
+          fi
+
+  # Stage 6 --------------------------------------------------------------
+  deploy-migrations:
+    name: Stage 6 — deploy migrations (gated)
+    runs-on: ubuntu-latest
+    needs: [schema, contract, test]
+    if: github.ref == 'refs/heads/main'
+    # Requires a GitHub Environment named "production" with a required
+    # reviewer, so migrations never auto-apply without human approval.
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply pending migrations to production
+        env:
+          PROD_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PROD_DATABASE_URL:-}" ]; then
+            echo "PROD_DATABASE_URL secret not set; nothing to do"; exit 0
+          fi
+          for f in server/migrations/*.sql; do
+            echo "=== $f"
+            psql "$PROD_DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+          done

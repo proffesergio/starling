@@ -1,0 +1,343 @@
+openapi: 3.0.3
+info:
+  title: Starling Device Fleet Orchestration API
+  version: 1.0.0
+  description: |
+    Control plane for enterprise-owned Android device fleets running
+    instrumented UI test workloads.
+
+    Two credential classes exist and are not interchangeable:
+      * **Device tokens** — issued at enrollment, scoped to a single device,
+        may only reach `/devices/*`, `/tasks/next`, `/tasks/{id}/result`
+        and `/telemetry/log`.
+      * **Operator tokens** — issued to console users, may not poll for tasks.
+
+servers:
+  - url: https://api.starling.example/api/v1
+    description: Production
+  - url: http://localhost:8080/api/v1
+    description: Local development
+
+tags:
+  - name: Enrollment
+  - name: Tasks
+  - name: Telemetry
+
+security:
+  - bearerAuth: []
+
+paths:
+  /devices/register:
+    post:
+      tags: [Enrollment]
+      summary: Exchange a single-use enrollment code for a device credential
+      description: |
+        Unauthenticated. Consumes an enrollment code minted by an operator,
+        reserves a licensing seat, and returns a device-scoped JWT.
+        Idempotent per `fingerprint`: re-registering an existing device
+        rotates its token without consuming an additional seat.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceRegistrationRequest'
+      responses:
+        '201':
+          description: Device enrolled and seat assigned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceRegistrationResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: Enrollment code invalid, expired, or already consumed
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: Tenant seat limit reached
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /devices/heartbeat:
+    post:
+      tags: [Enrollment]
+      summary: Report liveness and runtime state
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HeartbeatRequest'
+      responses:
+        '200':
+          description: Heartbeat accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HeartbeatResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /tasks/next:
+    post:
+      tags: [Tasks]
+      summary: Lease the next queued task for this device
+      description: |
+        Atomically leases one task using `FOR UPDATE SKIP LOCKED`, so
+        concurrent pollers never receive the same task. The lease expires
+        after `timeout_seconds`; a reaper requeues abandoned leases until
+        `max_attempts` is exhausted.
+
+        Returns `204` when the queue is empty — clients should back off
+        rather than tight-loop.
+      parameters:
+        - in: query
+          name: wait
+          schema: { type: integer, minimum: 0, maximum: 60, default: 0 }
+          description: Long-poll seconds to hold the connection open.
+      responses:
+        '200':
+          description: A task was leased
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskLease'
+        '204':
+          description: No work available
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402':
+          description: Device holds no active licensing seat
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /tasks/{task_id}/result:
+    post:
+      tags: [Tasks]
+      summary: Report terminal outcome for a leased task
+      parameters:
+        - in: path
+          name: task_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskResultRequest'
+      responses:
+        '200':
+          description: Result recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [task_id, state]
+                properties:
+                  task_id: { type: string, format: uuid }
+                  state:   { $ref: '#/components/schemas/TaskState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: Lease expired or held by another device
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /telemetry/log:
+    post:
+      tags: [Telemetry]
+      summary: Ingest a batch of execution log entries
+      description: |
+        At-least-once delivery. Entries carry a monotonic `client_seq`;
+        the server deduplicates on `(device_id, client_seq, observed_at)`,
+        so replaying a batch after a network failure is safe.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogBatchRequest'
+      responses:
+        '202':
+          description: Batch accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, duplicates]
+                properties:
+                  accepted:   { type: integer }
+                  duplicates: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413':
+          description: Batch exceeds the 500-entry limit
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    BadRequest:
+      description: Malformed request
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: Missing, expired, or revoked credential
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Credential valid but not permitted for this operation
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: Too many requests
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type:   { type: string, format: uri }
+        title:  { type: string }
+        status: { type: integer }
+        detail: { type: string }
+
+    TaskState:
+      type: string
+      enum: [draft, queued, leased, running, succeeded, failed, cancelled, expired]
+
+    LogLevel:
+      type: string
+      enum: [trace, debug, info, warn, error, fatal]
+
+    DeviceRegistrationRequest:
+      type: object
+      required: [enrollment_code, fingerprint]
+      properties:
+        enrollment_code:
+          type: string
+          minLength: 8
+          maxLength: 64
+        fingerprint:
+          type: string
+          description: |
+            Opaque, stable, client-derived device identifier. The server
+            stores only a salted hash — never send a raw IMEI or ANDROID_ID.
+          minLength: 16
+          maxLength: 256
+        label:         { type: string, maxLength: 120 }
+        manufacturer:  { type: string, maxLength: 64 }
+        model:         { type: string, maxLength: 64 }
+        os_version:    { type: string, maxLength: 32 }
+        sdk_int:       { type: integer, minimum: 21, maximum: 100 }
+        client_version: { type: string, maxLength: 32 }
+
+    DeviceRegistrationResponse:
+      type: object
+      required: [device_id, tenant_id, access_token, expires_in, seat_id]
+      properties:
+        device_id:     { type: string, format: uuid }
+        tenant_id:     { type: string, format: uuid }
+        access_token:  { type: string }
+        refresh_token: { type: string }
+        expires_in:    { type: integer, description: Access token lifetime in seconds }
+        seat_id:       { type: string, format: uuid }
+        poll_interval_seconds:
+          type: integer
+          description: Server-directed base poll interval; clients must honour it.
+
+    HeartbeatRequest:
+      type: object
+      properties:
+        battery_pct:      { type: integer, minimum: 0, maximum: 100 }
+        client_version:   { type: string }
+        active_task_id:   { type: string, format: uuid, nullable: true }
+
+    HeartbeatResponse:
+      type: object
+      required: [server_time, poll_interval_seconds]
+      properties:
+        server_time:           { type: string, format: date-time }
+        poll_interval_seconds: { type: integer }
+        seat_state:            { type: string, enum: [reserved, active, released, revoked] }
+        directives:
+          type: array
+          description: Out-of-band commands, e.g. drain before maintenance.
+          items:
+            type: string
+            enum: [none, drain, reenroll, halt]
+
+    TaskLease:
+      type: object
+      required: [task_id, run_id, attempt, target_package, spec, lease_expires_at]
+      properties:
+        task_id:          { type: string, format: uuid }
+        run_id:           { type: string, format: uuid }
+        attempt:          { type: integer }
+        name:             { type: string }
+        target_package:
+          type: string
+          description: Package under test; always a tenant-authorised package.
+        spec:
+          type: object
+          description: Instrumentation runner arguments, fixtures, and assertions.
+        lease_expires_at: { type: string, format: date-time }
+        timeout_seconds:  { type: integer }
+
+    TaskResultRequest:
+      type: object
+      required: [run_id, outcome]
+      properties:
+        run_id:  { type: string, format: uuid }
+        outcome:
+          type: string
+          enum: [succeeded, failed, timed_out, abandoned]
+        assertions_passed: { type: integer, minimum: 0 }
+        assertions_failed: { type: integer, minimum: 0 }
+        summary:
+          type: object
+          description: Structured test report — failures, durations, artifacts.
+
+    LogEntry:
+      type: object
+      required: [observed_at, message]
+      properties:
+        client_seq:  { type: integer, format: int64 }
+        observed_at: { type: string, format: date-time }
+        level:       { $ref: '#/components/schemas/LogLevel' }
+        message:     { type: string, maxLength: 8192 }
+        task_id:     { type: string, format: uuid, nullable: true }
+        run_id:      { type: string, format: uuid, nullable: true }
+        payload:     { type: object }
+
+    LogBatchRequest:
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items: { $ref: '#/components/schemas/LogEntry' }
